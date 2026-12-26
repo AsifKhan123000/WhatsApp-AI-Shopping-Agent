@@ -1,11 +1,16 @@
 import streamlit as st
-
+import os
 from products import (
     get_all_products, add_product, update_product, update_stock,
     delete_product, get_product_by_sku
 )
 from orders import (
-    get_all_orders, create_order, get_order_details, update_order_status
+    get_all_orders,
+    create_order,
+    get_order_details,
+    update_order_status,
+    get_all_return_requests,
+    review_return_request
 )
 from chatbot import shopping_assistant
 from gemini import extract_order_items
@@ -17,13 +22,219 @@ init_db()
 
 # ---------- Page setup ----------
 
-st.set_page_config(page_title="AI Shopping Assistant", page_icon="🛍️", layout="wide")
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@700&display=swap');
-h1 { font-family: 'Orbitron', sans-serif !important; }
-[data-testid="stMetric"] { border-left: 3px solid #22d3ee; padding-left: 12px; }
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Orbitron:wght@600;700&display=swap');
+
+/* ==============================
+   GLOBAL DESIGN
+============================== */
+
+:root {
+    --bg: #07111f;
+    --surface: #102238;
+    --surface-light: #152b43;
+    --accent: #22d3ee;
+    --text: #e6f1ff;
+    --muted: #94a3b8;
+    --border: rgba(148, 163, 184, 0.16);
+}
+
+.stApp {
+    background:
+        radial-gradient(ellipse at 50% -15%, rgba(34,211,238,0.10), transparent 45%),
+        #07111f;
+    color: var(--text);
+    font-family: 'Inter', sans-serif;
+}
+
+/* Main content */
+
+.block-container {
+    max-width: 1500px;
+    padding-top: 2rem;
+    padding-bottom: 3rem;
+}
+
+/* Headings */
+
+h1, h2, h3 {
+    color: #f8fafc !important;
+    font-family: 'Inter', sans-serif !important;
+    font-weight: 800 !important;
+    letter-spacing: -0.7px;
+}
+
+h1 {
+    font-size: 2.4rem !important;
+}
+
+h2 {
+    font-size: 1.65rem !important;
+}
+
+h3 {
+    font-size: 1.2rem !important;
+}
+
+/* Body text */
+
+p, label, .stMarkdown {
+    color: var(--text);
+}
+
+/* ==============================
+   SIDEBAR
+============================== */
+
+section[data-testid="stSidebar"] {
+    background: linear-gradient(180deg, #0b1a2c, #07111f);
+    border-right: 1px solid var(--border);
+}
+
+section[data-testid="stSidebar"] h1 {
+    font-family: 'Orbitron', sans-serif !important;
+    color: var(--accent) !important;
+}
+
+/* ==============================
+   BUTTONS
+============================== */
+
+.stButton > button,
+.stFormSubmitButton > button {
+    background: linear-gradient(135deg, #22d3ee, #0891b2);
+    color: #04111d;
+    border: none;
+    border-radius: 10px;
+    font-weight: 700;
+    padding: 0.55rem 1rem;
+    transition: all 0.2s ease;
+}
+
+.stButton > button:hover,
+.stFormSubmitButton > button:hover {
+    background: linear-gradient(135deg, #67e8f9, #22d3ee);
+    color: #04111d;
+    border: none;
+    box-shadow: 0 0 20px rgba(34,211,238,0.25);
+    transform: translateY(-1px);
+}
+
+/* ==============================
+   PRODUCT CARDS & CONTAINERS
+============================== */
+
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    background: rgba(16, 34, 56, 0.78);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+    border-color: rgba(34,211,238,0.45);
+    box-shadow: 0 8px 30px rgba(0,0,0,0.20);
+}
+
+/* Product images */
+
+div[data-testid="stImage"] img {
+    border-radius: 12px;
+}
+
+/* ==============================
+   METRICS
+============================== */
+
+div[data-testid="stMetric"] {
+    background: linear-gradient(145deg, #102238, #0b1a2c);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 12px;
+    padding: 16px;
+}
+
+div[data-testid="stMetricLabel"] {
+    color: var(--muted);
+}
+
+div[data-testid="stMetricValue"] {
+    color: #f8fafc;
+    font-weight: 800;
+}
+
+/* ==============================
+   INPUTS
+============================== */
+
+.stTextInput input,
+.stNumberInput input,
+.stTextArea textarea {
+    background: #0b1a2c !important;
+    color: #f8fafc !important;
+    border: 1px solid #294158 !important;
+    border-radius: 9px !important;
+}
+
+.stSelectbox div[data-baseweb="select"] > div {
+    background: #0b1a2c;
+    border-color: #294158;
+    border-radius: 9px;
+}
+
+/* ==============================
+   TABS
+============================== */
+
+button[data-baseweb="tab"] {
+    color: var(--muted);
+    font-weight: 600;
+}
+
+button[data-baseweb="tab"][aria-selected="true"] {
+    color: var(--accent);
+}
+
+/* ==============================
+   TABLES
+============================== */
+
+div[data-testid="stDataFrame"] {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+/* ==============================
+   CHAT
+============================== */
+
+div[data-testid="stChatMessage"] {
+    background: rgba(16, 34, 56, 0.8);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px;
+}
+
+/* ==============================
+   DIVIDERS & CAPTIONS
+============================== */
+
+hr {
+    border-color: var(--border);
+}
+
+.stCaption {
+    color: var(--muted);
+}
+
+/* Remove unnecessary top decoration */
+
+header[data-testid="stHeader"] {
+    background: rgba(7, 17, 31, 0.85);
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -36,7 +247,18 @@ def notify_and_rerun(message):
     st.session_state.flash = message
     st.rerun()
 
+def display_product_image(product):
+    """Display a product image from a local path or URL."""
+    image_path = product["image_url"]
 
+    if image_path and os.path.isfile(image_path):
+        st.image(image_path, use_container_width=True)
+
+    elif image_path and image_path.startswith("https://"):
+        st.image(image_path, use_container_width=True)
+
+    else:
+        st.info("Product image not available.")
 def add_reply(text):
     st.session_state.messages.append({"role": "assistant", "content": text})
 
@@ -264,8 +486,11 @@ def customer_order_tracking():
 
 def customer_store():
 
-    st.header("🛍️ Explore Our Products")
-    st.write("Find the products you're looking for.")
+    # ---------- CINEMATIC STORE HERO ----------
+
+
+    st.markdown("## Explore Our Collection")
+    st.caption("Discover products selected for your everyday technology needs.")
 
     products = get_all_products()
 
@@ -386,6 +611,8 @@ def customer_store():
         with columns[index % 3]:
 
             with st.container(border=True):
+                
+                display_product_image(product)
 
                 st.subheader(product["name"])
 
@@ -700,7 +927,7 @@ def admin_dashboard():
     col5.metric("Order value", f"Rs. {total_sales:,.0f}")
     st.caption("Order value leaves out cancelled orders.")
 
-    orders_tab, inventory_tab = st.tabs(["Orders", "Inventory"])
+    orders_tab, inventory_tab,returns_tab = st.tabs(["Orders", "Inventory", "Return Requests"])
 
     with inventory_tab:
         low_stock = [p for p in products if p["stock"] <= 5]
@@ -709,7 +936,27 @@ def admin_dashboard():
         if products:
             if not low_stock:
                 st.success("All products have sufficient stock.")
-            st.dataframe([dict(p) for p in products], use_container_width=True, hide_index=True)
+
+            st.subheader("Product Inventory Gallery")
+
+            columns = st.columns(3)
+
+            for index, product in enumerate(products):
+                with columns[index % 3]:
+                    with st.container(border=True):
+                        display_product_image(product)
+
+                        st.markdown(f"**{product['name']}**")
+                        st.caption(f"SKU: {product['sku']}")
+                        st.write(f"Price: Rs. {product['price']:,.2f}")
+                        st.write(f"Stock: {product['stock']}")
+
+            st.subheader("Inventory Data")
+            st.dataframe(
+                [dict(p) for p in products],
+                use_container_width=True,
+                hide_index=True
+            )
         else:
             st.info("No products yet. Add one in Product Management.")
 
@@ -753,6 +1000,145 @@ def admin_dashboard():
                 st.error("Could not update the order.")
             except Exception as error:
                 st.error(str(error))
+
+
+    # ============================================================
+    # RETURN REQUEST MANAGEMENT
+    # ============================================================
+
+    with returns_tab:
+
+        st.subheader("Customer Return Requests")
+
+        return_requests = get_all_return_requests()
+
+        if not return_requests:
+            st.info("No return requests have been submitted yet.")
+
+        else:
+
+            # Summary metrics
+            pending = [
+                r for r in return_requests
+                if r["status"] == "Pending"
+            ]
+
+            approved = [
+                r for r in return_requests
+                if r["status"] == "Approved"
+            ]
+
+            rejected = [
+                r for r in return_requests
+                if r["status"] == "Rejected"
+            ]
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric("Pending", len(pending))
+            col2.metric("Approved", len(approved))
+            col3.metric("Rejected", len(rejected))
+
+            st.divider()
+
+            st.subheader("All Return Requests")
+
+            st.dataframe(
+                return_requests,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.divider()
+
+            st.subheader("Review a Return Request")
+
+            if not pending:
+                st.success("There are no pending return requests.")
+
+            else:
+
+                selected_request = st.selectbox(
+                    "Select pending request",
+                    pending,
+                    format_func=lambda r: (
+                        f"Request #{r['id']} - "
+                        f"{r['order_number']} - {r['name']}"
+                    ),
+                    key="selected_return_request"
+                )
+
+                st.write(
+                    f"**Request ID:** {selected_request['id']}"
+                )
+
+                st.write(
+                    f"**Order:** {selected_request['order_number']}"
+                )
+
+                st.write(
+                    f"**Customer:** {selected_request['name']}"
+                )
+
+                st.write(
+                    f"**Phone:** {selected_request['phone']}"
+                )
+
+                st.write(
+                    f"**Order amount:** "
+                    f"Rs. {selected_request['total_amount']:,.2f}"
+                )
+
+                st.write(
+                    f"**Reason:** {selected_request['reason']}"
+                )
+
+                admin_note = st.text_area(
+                    "Admin review note",
+                    key=f"return_note_{selected_request['id']}",
+                    placeholder="Enter your decision or explanation..."
+                )
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    if st.button(
+                        "Approve Return",
+                        type="primary",
+                        use_container_width=True
+                    ):
+                        try:
+                            review_return_request(
+                                selected_request["id"],
+                                "Approved",
+                                admin_note
+                            )
+
+                            notify_and_rerun(
+                                "Return request approved successfully."
+                            )
+
+                        except Exception as error:
+                            st.error(str(error))
+
+                with col2:
+                    if st.button(
+                        "Reject Return",
+                        use_container_width=True
+                    ):
+                        try:
+                            review_return_request(
+                                selected_request["id"],
+                                "Rejected",
+                                admin_note
+                            )
+
+                            notify_and_rerun(
+                                "Return request rejected."
+                            )
+
+                        except Exception as error:
+                            st.error(str(error))
 
 
 def product_management():

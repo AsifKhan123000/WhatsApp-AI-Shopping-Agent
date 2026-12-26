@@ -267,6 +267,8 @@ def track_order(order_number):
 
 
 # 4. Update order status
+
+# 4. Update order status
 def update_order_status(order_number, new_status):
 
     allowed_statuses = [
@@ -287,7 +289,7 @@ def update_order_status(order_number, new_status):
         conn.execute("BEGIN IMMEDIATE")
 
         order = conn.execute("""
-            SELECT id, status
+            SELECT id, status, delivered_at
             FROM orders
             WHERE order_number = ?
         """, (order_number,)).fetchone()
@@ -303,7 +305,21 @@ def update_order_status(order_number, new_status):
                 "A cancelled order cannot be changed again."
             )
 
-        # Restore inventory when an order is cancelled
+        # Delivered orders cannot be cancelled or reopened.
+        if old_status == "Delivered" and new_status != "Delivered":
+            raise ValueError(
+                "This order has already been delivered. "
+                "Use the return request process instead."
+            )
+
+        # Cancellation is allowed only before shipping.
+        if new_status == "Cancelled" and old_status == "Shipped":
+            raise ValueError(
+                "This order has already been shipped. "
+                "Cancellation is not allowed."
+            )
+
+        # Restore inventory only for eligible cancellations.
         if new_status == "Cancelled":
 
             items = conn.execute("""
@@ -322,15 +338,31 @@ def update_order_status(order_number, new_status):
                     item["product_id"]
                 ))
 
-        conn.execute("""
-            UPDATE orders
-            SET status = ?
-            WHERE id = ?
-        """, (new_status, order["id"]))
+        # Record delivery time when an order becomes Delivered.
+        if new_status == "Delivered":
+            conn.execute("""
+                UPDATE orders
+                SET status = 'Delivered',
+                    delivered_at = COALESCE(
+                        delivered_at,
+                        CURRENT_TIMESTAMP
+                    )
+                WHERE id = ?
+            """, (order["id"],))
+
+        else:
+            conn.execute("""
+                UPDATE orders
+                SET status = ?
+                WHERE id = ?
+            """, (new_status, order["id"]))
 
         conn.commit()
 
         print("Order status updated to:", new_status)
+
+        if new_status == "Delivered":
+            print("Delivery timestamp recorded.")
 
         if new_status == "Cancelled":
             print("Inventory has been restored.")
@@ -416,6 +448,67 @@ def get_order_details(order_number):
     finally:
         conn.close()
 
+def cancel_customer_order(order_number, customer_phone):
+    """
+    Cancel an order only if it belongs to the requesting customer.
+    """
+
+    details = get_order_details(order_number)
+
+    if not details:
+        return {
+            "success": False,
+            "message": "Order not found. Please check your order number."
+        }
+
+    order = details["order"]
+
+    # Verify customer ownership
+    if order["phone"] != customer_phone:
+        return {
+            "success": False,
+            "message": "You are not authorized to cancel this order."
+        }
+
+    if order["status"] == "Shipped":
+        return {
+            "success": False,
+            "message": "Your order has already been shipped and cannot be cancelled."
+        }
+
+    if order["status"] == "Delivered":
+        return {
+            "success": False,
+            "message": "Your order has already been delivered. You can submit a return request instead."
+        }
+
+    if order["status"] == "Cancelled":
+        return {
+            "success": False,
+            "message": "This order has already been cancelled."
+        }
+
+    try:
+        success = update_order_status(order_number, "Cancelled")
+
+        if success:
+            return {
+                "success": True,
+                "message": (
+                    f"Your order {order_number} has been cancelled successfully."
+                )
+            }
+
+        return {
+            "success": False,
+            "message": "Unable to cancel this order."
+        }
+
+    except ValueError as error:
+        return {
+            "success": False,
+            "message": str(error)
+        }
 
 # 6. Display order catalog
 def display_all_orders():
@@ -437,6 +530,278 @@ def display_all_orders():
         )
 
     print("Total orders:", len(orders))
+
+
+
+# ============================================================
+# 7. RETURN AND REFUND MANAGEMENT
+# ============================================================
+
+def get_return_eligibility(order_number, phone):
+    """Check whether a customer can request a return within 3 days."""
+
+    conn = get_connection()
+
+    try:
+        order = conn.execute("""
+            SELECT
+                orders.id,
+                orders.order_number,
+                orders.status,
+                orders.delivered_at,
+                customers.phone
+            FROM orders
+            JOIN customers
+                ON orders.customer_id = customers.id
+            WHERE orders.order_number = ?
+              AND customers.phone = ?
+        """, (order_number, phone)).fetchone()
+
+        if order is None:
+            return {
+                "eligible": False,
+                "message": "Order not found for this customer."
+            }
+
+        if order["status"] != "Delivered":
+            return {
+                "eligible": False,
+                "message": "Only delivered orders can be returned."
+            }
+
+        if not order["delivered_at"]:
+            return {
+                "eligible": False,
+                "message": "Delivery date is not available. Please contact support."
+            }
+
+        eligibility = conn.execute("""
+            SELECT
+                datetime('now') <= datetime(
+                    ?, '+3 days'
+                ) AS is_eligible,
+                datetime(?, '+3 days') AS deadline
+        """, (
+            order["delivered_at"],
+            order["delivered_at"]
+        )).fetchone()
+
+        if not eligibility["is_eligible"]:
+            return {
+                "eligible": False,
+                "message": "The 3-day return window has expired.",
+                "delivered_at": order["delivered_at"],
+                "deadline": eligibility["deadline"]
+            }
+
+        return {
+            "eligible": True,
+            "message": "This order is eligible for a return request.",
+            "delivered_at": order["delivered_at"],
+            "deadline": eligibility["deadline"]
+        }
+
+    finally:
+        conn.close()
+
+
+def create_return_request(order_number, phone, reason):
+    """Create a return request for an eligible delivered order."""
+
+    if not order_number.strip():
+        raise ValueError("Order number is required.")
+
+    if not phone.strip():
+        raise ValueError("Customer phone is required.")
+
+    if not reason.strip():
+        raise ValueError("Please provide a return reason.")
+
+    conn = get_connection()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        order = conn.execute("""
+            SELECT
+                orders.id,
+                orders.status,
+                orders.delivered_at
+            FROM orders
+            JOIN customers
+                ON orders.customer_id = customers.id
+            WHERE orders.order_number = ?
+              AND customers.phone = ?
+        """, (
+            order_number.strip(),
+            phone.strip()
+        )).fetchone()
+
+        if order is None:
+            raise ValueError(
+                "Order not found for this customer."
+            )
+
+        if order["status"] != "Delivered":
+            raise ValueError(
+                "Only delivered orders can be returned."
+            )
+
+        if not order["delivered_at"]:
+            raise ValueError(
+                "Delivery date is unavailable."
+            )
+
+        eligibility = conn.execute("""
+            SELECT datetime('now') <= datetime(
+                ?, '+3 days'
+            ) AS is_eligible
+        """, (order["delivered_at"],)).fetchone()
+
+        if not eligibility["is_eligible"]:
+            raise ValueError(
+                "The 3-day return window has expired."
+            )
+
+        existing_request = conn.execute("""
+            SELECT id, status
+            FROM return_requests
+            WHERE order_id = ?
+        """, (order["id"],)).fetchone()
+
+        if existing_request:
+            raise ValueError(
+                "A return request already exists for this order. "
+                f"Request status: {existing_request['status']}."
+            )
+
+        cursor = conn.execute("""
+            INSERT INTO return_requests (
+                order_id,
+                reason,
+                status
+            )
+            VALUES (?, ?, 'Pending')
+        """, (
+            order["id"],
+            reason.strip()
+        ))
+
+        request_id = cursor.lastrowid
+
+        conn.commit()
+
+        return {
+            "success": True,
+            "request_id": request_id,
+            "message": (
+                "Your return request has been submitted "
+                "and is awaiting admin review."
+            )
+        }
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+def get_all_return_requests():
+    """Retrieve all return requests for the admin dashboard."""
+
+    conn = get_connection()
+
+    try:
+        requests = conn.execute("""
+            SELECT
+                return_requests.id,
+                orders.order_number,
+                customers.name,
+                customers.phone,
+                orders.total_amount,
+                return_requests.reason,
+                return_requests.status,
+                return_requests.requested_at,
+                return_requests.reviewed_at,
+                return_requests.admin_note
+            FROM return_requests
+            JOIN orders
+                ON return_requests.order_id = orders.id
+            JOIN customers
+                ON orders.customer_id = customers.id
+            ORDER BY return_requests.id DESC
+        """).fetchall()
+
+        return [dict(request) for request in requests]
+
+    finally:
+        conn.close()
+
+
+def review_return_request(request_id, decision, admin_note=None):
+    """Approve or reject a pending return request."""
+
+    allowed_decisions = ["Approved", "Rejected"]
+
+    if decision not in allowed_decisions:
+        raise ValueError(
+            "Decision must be Approved or Rejected."
+        )
+
+    conn = get_connection()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        request = conn.execute("""
+            SELECT
+                return_requests.id,
+                return_requests.status,
+                orders.status AS order_status
+            FROM return_requests
+            JOIN orders
+                ON return_requests.order_id = orders.id
+            WHERE return_requests.id = ?
+        """, (request_id,)).fetchone()
+
+        if request is None:
+            raise ValueError("Return request not found.")
+
+        if request["status"] != "Pending":
+            raise ValueError(
+                "This return request has already been reviewed."
+            )
+
+        if request["order_status"] != "Delivered":
+            raise ValueError(
+                "The associated order is no longer eligible for return review."
+            )
+
+        conn.execute("""
+            UPDATE return_requests
+            SET
+                status = ?,
+                reviewed_at = CURRENT_TIMESTAMP,
+                admin_note = ?
+            WHERE id = ?
+        """, (
+            decision,
+            admin_note.strip() if admin_note else None,
+            request_id
+        ))
+
+        conn.commit()
+
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
 
 
 # Testing the order management module

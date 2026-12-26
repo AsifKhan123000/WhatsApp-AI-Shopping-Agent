@@ -38,6 +38,19 @@ def init_db():
             )
         """)
 
+        # Migrate products table to support product images
+        product_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(products)"
+            ).fetchall()
+        }
+
+        if "image_url" not in product_columns:
+            conn.execute(
+                "ALTER TABLE products ADD COLUMN image_url TEXT"
+            )
+
         # 2. Customers
         conn.execute("""
             CREATE TABLE IF NOT EXISTS customers (
@@ -80,6 +93,12 @@ def init_db():
         if "checkout_id" not in order_columns:
             conn.execute(
                 "ALTER TABLE orders ADD COLUMN checkout_id TEXT"
+            )
+
+        # Add delivery timestamp for return eligibility
+        if "delivered_at" not in order_columns:
+            conn.execute(
+                "ALTER TABLE orders ADD COLUMN delivered_at TIMESTAMP"
             )
 
         # Ensure each checkout can create only one order
@@ -148,10 +167,24 @@ def init_db():
                 ADD COLUMN status TEXT NOT NULL DEFAULT 'processing'
             """)
 
+        # 8. Return requests
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS return_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at TIMESTAMP,
+                admin_note TEXT,
+                FOREIGN KEY (order_id) REFERENCES orders(id)
+            )
+        """)
+
         conn.commit()
 
         print("Database initialized successfully!")
-        print("All seven tables are ready.")
+        print("All eight tables are ready.")
 
     except Exception:
         conn.rollback()

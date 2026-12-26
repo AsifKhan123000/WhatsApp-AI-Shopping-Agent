@@ -3,12 +3,18 @@ import os
 import hmac
 import hashlib
 import traceback
-from orders import track_order
+
 from flask import Flask, request
 from dotenv import load_dotenv
 
+from orders import (
+    track_order,
+    cancel_customer_order
+)
+
 from whatsapp import send_whatsapp_message
 from products import get_all_products
+from gemini import generate_response
 
 from database import (
     get_message_status,
@@ -19,12 +25,14 @@ from database import (
 from whatsapp_orders import (
     get_session,
     add_items_to_cart,
+    get_cart_message,
     start_checkout,
     save_customer_name,
     save_delivery_address,
     confirm_whatsapp_order,
     cancel_whatsapp_checkout,
     recover_interrupted_checkouts,
+    extract_order_items_locally,
 )
 
 load_dotenv()
@@ -35,79 +43,9 @@ VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
 APP_SECRET = os.getenv("WHATSAPP_APP_SECRET")
 
 
-# 1. Meta webhook verification
-@app.route("/webhook", methods=["GET"])
-def verify_webhook():
-
-    mode = request.args.get("hub.mode")
-    token = request.args.get("hub.verify_token")
-    challenge = request.args.get("hub.challenge")
-
-    if mode == "subscribe" and token == VERIFY_TOKEN:
-        return challenge, 200
-
-    return "Verification failed", 403
-
-
-# 2. Verify Meta request signature
-def verify_signature(payload, signature):
-
-    if not APP_SECRET or not signature:
-        return False
-
-    expected_signature = "sha256=" + hmac.new(
-        APP_SECRET.encode("utf-8"),
-        payload,
-        hashlib.sha256
-    ).hexdigest()
-
-    return hmac.compare_digest(expected_signature, signature)
-
-
-# 3. Display customer's shopping cart
-def get_cart_message(phone):
-
-    session = get_session(phone)
-    cart = session["data"].get("cart", [])
-
-    if not cart:
-        return "Your shopping cart is empty."
-
-    products = get_all_products()
-
-    lines = ["Your shopping cart:\n"]
-    total = 0
-
-    for item in cart:
-
-        product = next(
-            (p for p in products if p["sku"] == item["sku"]),
-            None
-        )
-
-        if product is None:
-            lines.append(
-                "A product in your cart is no longer available."
-            )
-            continue
-
-        subtotal = product["price"] * item["quantity"]
-        total += subtotal
-
-        lines.append(
-            f"{product['name']} x {item['quantity']} "
-            f"= Rs. {subtotal:.2f}"
-        )
-
-    lines.append(f"\nTotal: Rs. {total:.2f}")
-    lines.append("\nType 'checkout' to continue.")
-
-    return "\n".join(lines)
-
-
-# 4. Process customer messages
-
-
+# ============================================================
+# 1. PROCESS CUSTOMER MESSAGE
+# ============================================================
 
 def process_customer_message(phone, message_text):
 
@@ -117,7 +55,10 @@ def process_customer_message(phone, message_text):
     session = get_session(phone)
     state = session["state"]
 
-    # Handle greetings without using Gemini
+    # --------------------------------------------------------
+    # GREETINGS
+    # --------------------------------------------------------
+
     greetings = [
         "hi",
         "hello",
@@ -133,30 +74,58 @@ def process_customer_message(phone, message_text):
 
     if command in greetings:
         return (
-            "Assalamualaikum! Welcome to our store. 👋\n\n"
+            "Assalamualaikum! Welcome to our store.\n\n"
             "I can help you:\n"
-            "• Browse products\n"
-            "• Add products to your cart\n"
-            "• View your cart\n"
-            "• Place an order\n"
-            "• Track your orders\n\n"
-            "Type a product name to get started, "
-            "or type CART to view your cart."
+            "- Browse products\n"
+            "- Add products to your cart\n"
+            "- View your cart\n"
+            "- Place an order\n"
+            "- Track your orders\n"
+            "- Cancel an existing order\n\n"
+            "Type BROWSE PRODUCTS to see our catalog, "
+            "or CART to view your cart."
         )
 
-    # Cancel checkout
+    # --------------------------------------------------------
+    # CANCEL CHECKOUT
+    # --------------------------------------------------------
+
     if command in ["cancel", "cancel checkout"]:
         return cancel_whatsapp_checkout(phone)
 
-    # Collect customer name
+    # --------------------------------------------------------
+    # CANCEL AN EXISTING ORDER
+    # --------------------------------------------------------
+
+    if command.startswith("cancel "):
+
+        parts = text.split(maxsplit=1)
+
+        if len(parts) == 2 and parts[1].upper().startswith("ORD-"):
+
+            order_number = parts[1].strip().upper()
+
+            result = cancel_customer_order(
+                order_number,
+                phone
+            )
+
+            return result["message"]
+
+    # --------------------------------------------------------
+    # CHECKOUT CUSTOMER INFORMATION
+    # --------------------------------------------------------
+
     if state == "awaiting_name":
         return save_customer_name(phone, text)
 
-    # Collect delivery address
     if state == "awaiting_address":
         return save_delivery_address(phone, text)
 
-    # Confirm or reject order
+    # --------------------------------------------------------
+    # ORDER CONFIRMATION
+    # --------------------------------------------------------
+
     if state == "awaiting_confirmation":
 
         if command in ["yes", "confirm", "confirm order"]:
@@ -170,21 +139,74 @@ def process_customer_message(phone, message_text):
             "or NO to cancel checkout."
         )
 
-    # Start checkout
+    # --------------------------------------------------------
+    # START CHECKOUT
+    # --------------------------------------------------------
+
     if command in ["checkout", "check out"]:
         return start_checkout(phone)
 
-    # Display cart
-    if command in ["cart", "view cart", "show cart"]:
+    # --------------------------------------------------------
+    # VIEW CART
+    # --------------------------------------------------------
+
+    if command in [
+        "cart",
+        "view cart",
+        "show cart"
+    ]:
         return get_cart_message(phone)
 
-    # Track order without Gemini
-    if command.startswith("track "):
+    # --------------------------------------------------------
+    # BROWSE PRODUCTS
+    # --------------------------------------------------------
 
-        order_number = text[6:].strip()
+    if command in [
+        "browse products",
+        "browse",
+        "show products",
+        "products",
+        "catalog",
+        "show catalog"
+    ]:
+
+        products = get_all_products()
+
+        if not products:
+            return "Sorry, no products are currently available."
+
+        response = "Welcome to our product catalog!\n\n"
+
+        for product in products:
+
+            response += (
+                f"Product: {product['name']}\n"
+                f"Description: {product['description']}\n"
+                f"Price: Rs. {product['price']}\n"
+                f"Available Stock: {product['stock']}\n\n"
+            )
+
+        response += (
+            "To purchase a product, type its name "
+            "and quantity.\n"
+            "Example: Add 2 Wireless Headphones"
+        )
+
+        return response
+
+    # --------------------------------------------------------
+    # TRACK ORDER
+    # --------------------------------------------------------
+
+    if command == "track" or command.startswith("track "):
+
+        order_number = text[5:].strip()
 
         if not order_number:
-            return "Please provide an order number.\nExample: track ORD-XXXXXXXX"
+            return (
+                "Please provide an order number.\n"
+                "Example: track ORD-XXXXXXXX"
+            )
 
         order = track_order(order_number)
 
@@ -195,112 +217,145 @@ def process_customer_message(phone, message_text):
             )
 
         return (
-            f"Order Tracking Information\n\n"
+            "Order Tracking Information\n\n"
             f"Order Number: {order_number}\n"
             f"Status: {order['status']}\n"
         )
 
-    # Identify and add product requests
-    result = add_items_to_cart(phone, text)
+    # ========================================================
+    # 2. INTELLIGENT MESSAGE ROUTING
+    # ========================================================
 
-    return result["message"]
+    products = get_all_products()
+
+    # Detect clear product purchase requests locally.
+    local_result = extract_order_items_locally(
+        text,
+        products
+    )
+
+    if local_result["intent"] == "place_order":
+
+        result = add_items_to_cart(
+            phone,
+            text
+        )
+
+        return result["message"]
+
+    # ========================================================
+    # 3. PREPARE STORE CATALOG CONTEXT
+    # ========================================================
+
+    catalog_context = "\n".join(
+        [
+            f"Product: {product['name']}, "
+            f"Description: {product['description']}, "
+            f"Price: Rs. {product['price']}, "
+            f"Available stock: {product['stock']}"
+            for product in products
+        ]
+    )
+
+    # ========================================================
+    # 4. GEMINI AI CONVERSATION
+    # ========================================================
+
+    return generate_response(
+        text,
+        context=catalog_context
+    )
 
 
-# 5. Process an individual WhatsApp message
+# ============================================================
+# 5. PROCESS AN INDIVIDUAL WHATSAPP MESSAGE
+# ============================================================
+
 def handle_incoming_message(message):
 
     sender = message.get("from", "")
     message_id = message.get("id", "")
-    message_type = message.get("type", "")
 
-    # Ignore non-text messages
+    message_type = message.get("type")
+
     if message_type != "text":
-        print("Ignoring non-text WhatsApp message.")
+        print("Ignored non-text message.")
         return
 
-    # Validate sender and message ID
-    if not sender or not message_id:
-        print("Ignoring message without sender or ID.")
+    message_text = (
+        message.get("text", {}).get("body", "").strip()
+    )
+
+    if not sender or not message_id or not message_text:
+        print("Invalid incoming message.")
         return
 
-    message_text = message.get(
-        "text", {}
-    ).get("body", "").strip()
+    # --------------------------------------------------------
+    # CHECK DUPLICATE MESSAGE
+    # --------------------------------------------------------
 
-    if not message_text:
-        print("Ignoring empty WhatsApp message.")
-        return
-
-    # Check existing message status
     existing_status = get_message_status(message_id)
 
-    if existing_status is not None:
+    if existing_status:
 
         print(
-            "Duplicate message ignored:",
-            message_id,
-            "| Status:",
-            existing_status
+            f"Duplicate message ignored: "
+            f"{message_id} | Status: {existing_status}"
         )
 
         return
 
-    # Atomically register the message
-    if not mark_message_processed(message_id):
+    # --------------------------------------------------------
+    # REGISTER MESSAGE ATOMICALLY
+    # --------------------------------------------------------
 
-        print("Duplicate message ignored:", message_id)
+    registered = mark_message_processed(message_id)
+
+    if not registered:
+        print(f"Duplicate message ignored: {message_id}")
         return
 
-    print("\n========== NEW WHATSAPP MESSAGE ==========")
-    print("Customer Number:", sender)
-    print("Message:", message_text)
-    print("Message ID:", message_id)
-
-    # Process customer message
     try:
+
+        print("\n========== NEW WHATSAPP MESSAGE ==========")
+        print("Customer Number:", sender)
+        print("Message:", message_text)
+        print("Message ID:", message_id)
 
         reply = process_customer_message(
             sender,
             message_text
         )
 
-        print("\nAssistant:", reply)
-
     except Exception as error:
 
-        print("MESSAGE PROCESSING FAILED:", error)
+        print("Message processing error:", error)
         traceback.print_exc()
 
-        try:
-            update_message_status(message_id, "failed")
-        except Exception:
-            print("Could not update failed message status.")
-            traceback.print_exc()
-
-        return
-
-    # Mark business processing complete BEFORE sending reply.
-    # This prevents duplicate order creation if sending fails.
-    try:
-
-        updated = update_message_status(
+        update_message_status(
             message_id,
-            "completed"
+            "failed"
         )
 
-        if not updated:
-            print("WARNING: Could not mark message completed.")
-            return
-
-    except Exception as error:
-
-        print("Could not save completed message status:", error)
-        traceback.print_exc()
-
-        # Do not repeat the business operation automatically.
         return
 
-    # Send WhatsApp reply
+    # --------------------------------------------------------
+    # MARK COMPLETED BEFORE SENDING
+    # --------------------------------------------------------
+
+    completed = update_message_status(
+        message_id,
+        "completed"
+    )
+
+    if not completed:
+        print("Could not update message status.")
+        return
+
+    # --------------------------------------------------------
+    # SEND WHATSAPP RESPONSE
+    # --------------------------------------------------------
+
     try:
 
         send_result = send_whatsapp_message(
@@ -308,60 +363,66 @@ def handle_incoming_message(message):
             reply
         )
 
-        if send_result.get("success"):
-
-            print("WhatsApp API accepted the message.")
-
-            sent_messages = send_result.get(
-                "data", {}
-            ).get("messages", [])
-
-            if sent_messages:
-                print(
-                    "WhatsApp Message ID:",
-                    sent_messages[0].get("id")
-                )
-
-        else:
-
-            print("WHATSAPP MESSAGE FAILED!")
-
-            print(
-                "Meta API Error:",
-                send_result.get("error", "Unknown error")
-            )
-
-            print(
-                "Business processing remains completed. "
-                "Do not replay this message automatically."
-            )
+        print("WhatsApp response:", send_result)
 
     except Exception as error:
 
-        print("WHATSAPP SENDING ERROR:", error)
+        print("WhatsApp sending error:", error)
         traceback.print_exc()
 
-        print(
-            "Business processing remains completed. "
-            "Do not replay this message automatically."
+    print("Message processing completed.")
+
+
+# ============================================================
+# 6. WEBHOOK VERIFICATION
+# ============================================================
+
+@app.route("/webhook", methods=["GET"])
+def verify_webhook():
+
+    mode = request.args.get("hub.mode")
+    token = request.args.get("hub.verify_token")
+    challenge = request.args.get("hub.challenge")
+
+    if mode == "subscribe" and token == VERIFY_TOKEN:
+
+        print("Webhook verified successfully.")
+        return challenge, 200
+
+    return "Verification failed", 403
+
+
+# ============================================================
+# 7. WEBHOOK MESSAGE RECEIVER
+# ============================================================
+
+@app.route("/webhook", methods=["POST"])
+def receive_webhook():
+
+    signature = request.headers.get(
+        "X-Hub-Signature-256",
+        ""
+    )
+
+    if APP_SECRET:
+
+        expected_signature = (
+            "sha256="
+            + hmac.new(
+                APP_SECRET.encode("utf-8"),
+                request.get_data(),
+                hashlib.sha256
+            ).hexdigest()
         )
 
-    print("Message processing status: completed")
-    print("==========================================\n")
+        if not hmac.compare_digest(
+            signature,
+            expected_signature
+        ):
 
+            print("Invalid webhook signature.")
+            return "Invalid signature", 403
 
-# 6. Receive WhatsApp messages
-@app.route("/webhook", methods=["POST"])
-def receive_message():
-
-    raw_body = request.get_data()
-    signature = request.headers.get("X-Hub-Signature-256")
-
-    # Verify Meta signature
-    if not verify_signature(raw_body, signature):
-        return "Invalid signature", 403
-
-    # Validate JSON
     data = request.get_json(silent=True)
 
     if not data:
@@ -374,31 +435,29 @@ def receive_message():
             for change in entry.get("changes", []):
 
                 value = change.get("value", {})
-                messages = value.get("messages", [])
 
-                for message in messages:
+                for message in value.get("messages", []):
 
-                    try:
-                        handle_incoming_message(message)
-
-                    except Exception as error:
-
-                        print(
-                            "Individual message handling error:",
-                            error
-                        )
-                        traceback.print_exc()
+                    handle_incoming_message(message)
 
     except Exception as error:
 
-        print("Webhook processing error:", error)
+        print("Webhook error:", error)
         traceback.print_exc()
+
+        return "Webhook processing error", 500
 
     return "EVENT_RECEIVED", 200
 
 
-# 7. Start Flask server
+# ============================================================
+# 8. APPLICATION STARTUP
+# ============================================================
+
 if __name__ == "__main__":
+
+    print("Starting WhatsApp AI Shopping Assistant...")
+
     recover_interrupted_checkouts()
 
     app.run(

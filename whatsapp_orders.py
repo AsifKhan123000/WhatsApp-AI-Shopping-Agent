@@ -96,14 +96,61 @@ def normalize_text(text):
     return " ".join(text.split())
 
 
+
 def extract_order_items_locally(user_message, products):
     """
-    Identify catalog products and quantities locally.
-
-    Does not call Gemini.
+    Identify clear product purchase requests locally.
+    Product questions are not treated as orders.
     """
 
     message = normalize_text(user_message)
+
+    # Words and phrases that indicate a product question.
+    question_phrases = [
+        "what is",
+        "what are",
+        "price of",
+        "how much",
+        "do you have",
+        "is there",
+        "tell me about",
+        "information about",
+        "details about",
+        "recommend",
+        "suggest",
+        "available",
+        "in stock"
+    ]
+
+    if any(phrase in message for phrase in question_phrases):
+        return {
+            "intent": "unknown",
+            "items": []
+        }
+
+    # Clear purchase indicators.
+    order_phrases = [
+        "add",
+        "buy",
+        "order",
+        "purchase",
+        "want",
+        "need",
+        "get",
+        "put in cart"
+    ]
+
+    has_order_intent = any(
+        phrase in message.split()
+        or phrase in message
+        for phrase in order_phrases
+    )
+
+    if not has_order_intent:
+        return {
+            "intent": "unknown",
+            "items": []
+        }
 
     quantity_words = {
         "one": 1,
@@ -132,7 +179,6 @@ def extract_order_items_locally(user_message, products):
 
         product_name = normalize_text(product["name"])
 
-        # Support basic singular/plural differences.
         product_variants = {product_name}
 
         if product_name.endswith("s"):
@@ -157,7 +203,6 @@ def extract_order_items_locally(user_message, products):
         if not matched_variant:
             continue
 
-        # Find quantity immediately before product name.
         quantity = 1
 
         quantity_regex = (
@@ -169,7 +214,6 @@ def extract_order_items_locally(user_message, products):
         match = re.search(quantity_regex, message)
 
         if match:
-
             number = match.group(1)
             word = match.group(2)
 
@@ -375,6 +419,44 @@ def add_items_to_cart(phone, user_message):
             "success": False,
             "message": str(error)
         }
+
+
+def get_cart_message(phone):
+    """Display the customer's saved shopping cart."""
+
+    session = get_session(phone)
+    cart = session["data"].get("cart", [])
+
+    if not cart:
+        return "Your shopping cart is empty. Please add a product first."
+
+    products = get_all_products()
+    summary = []
+    total = 0
+
+    for item in cart:
+        product = next(
+            (p for p in products if p["sku"] == item["sku"]),
+            None
+        )
+
+        if product is None:
+            return "A product in your cart is no longer available."
+
+        subtotal = product["price"] * item["quantity"]
+        total += subtotal
+
+        summary.append(
+            f"{product['name']} x {item['quantity']} "
+            f"= Rs. {subtotal:.2f}"
+        )
+
+    message = "Your shopping cart:\n\n"
+    message += "\n".join(summary)
+    message += f"\n\nTotal: Rs. {total:.2f}"
+    message += "\n\nYou can add more products or type 'checkout'."
+
+    return message
 
 
 # ============================================================
