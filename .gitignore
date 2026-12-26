@@ -1,0 +1,23 @@
+
+# Virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Secret API keys
+.env
+
+# Local database
+database/*.db
+
+# IDE settings
+.vscode/
+
+# Backup files
+*.backup
+
+# Local backup and downloaded source copies
+backup/
+from_download/
